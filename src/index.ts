@@ -1,0 +1,511 @@
+import 'dotenv/config'
+import { serve } from '@hono/node-server'
+import { Hono } from 'hono'
+import { cors } from 'hono/cors'
+import { anthropic } from '@ai-sdk/anthropic'
+import { google } from '@ai-sdk/google'
+import { createOpenAI } from '@ai-sdk/openai'
+import { createMCPClient, type MCPClient } from '@ai-sdk/mcp'
+
+const ollama = createOpenAI({
+  baseURL: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1',
+  apiKey: 'ollama', // required by the provider but unused by Ollama
+})
+import { convertToModelMessages, stepCountIs, streamText, type ToolSet } from 'ai'
+
+// AI SDK Google provider reads GOOGLE_GENERATIVE_AI_API_KEY.
+// Keep backward compatibility with existing GEMINI_API_KEY setups.
+if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY && process.env.GEMINI_API_KEY) {
+  process.env.GOOGLE_GENERATIVE_AI_API_KEY = process.env.GEMINI_API_KEY
+}
+
+const app = new Hono()
+
+const defaultAllowedOrigins = [
+  'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:3002',
+  'http://localhost:3003',
+  'http://localhost:3004',
+  'http://localhost:3005',
+  'http://localhost:3006',
+]
+
+const allowedOrigins = process.env.CORS_ORIGINS
+  ? process.env.CORS_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
+  : defaultAllowedOrigins
+
+app.use('*', cors({
+  origin: allowedOrigins,
+  allowHeaders: ['Content-Type', 'Authorization'],
+  allowMethods: ['GET', 'POST', 'OPTIONS'],
+}))
+
+// ─── Model selection ───────────────────────────────────────────────────────
+// Priority: ollama (local) → ANTHROPIC_API_KEY → GEMINI_API_KEY
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'gemma3:4b'
+
+const LOCAL_MODEL_PREFIXES = ['gemma', 'llama', 'mistral', 'qwen', 'phi', 'deepseek', 'vicuna', 'falcon', 'orca']
+const isLocalModel = (m?: string) =>
+  !!m && (m.startsWith('ollama/') || LOCAL_MODEL_PREFIXES.some(p => m.startsWith(p)))
+
+// Models confirmed to support Ollama tool-calling format
+const TOOL_CAPABLE_LOCAL = [
+  'qwen2.5-coder', 'qwen2.5', 'qwen3',
+  'llama3.1', 'llama3.2', 'llama3.3',
+  'mistral', 'mixtral',
+  'deepseek-r1', 'deepseek-coder-v2',
+  'command-r',
+]
+const localSupportsTools = (m?: string) =>
+  !!m && TOOL_CAPABLE_LOCAL.some(p => m.startsWith(p))
+
+function getModel(modelName?: string) {
+  const hasGeminiKey = !!(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY)
+  const hasAnthropicKey = !!process.env.ANTHROPIC_API_KEY
+
+  // Explicit model request
+  if (modelName) {
+    if (modelName.startsWith('ollama/') || modelName.startsWith('gemma') || modelName.startsWith('llama') || modelName.startsWith('mistral') || modelName.startsWith('qwen')) {
+      const localModel = modelName.startsWith('ollama/') ? modelName.slice(7) : modelName
+      console.log(`[ai-chat-api] Using local Ollama model: ${localModel}`)
+      return ollama.chat(localModel)
+    }
+    if (modelName.startsWith('claude') && hasAnthropicKey) {
+      console.log(`[ai-chat-api] Using requested Anthropic model: ${modelName}`)
+      return anthropic(modelName)
+    }
+    if (modelName.startsWith('gemini') && hasGeminiKey) {
+      console.log(`[ai-chat-api] Using requested Gemini model: ${modelName}`)
+      return google(modelName)
+    }
+  }
+
+  // Default: prefer Anthropic, then Gemini
+  if (hasAnthropicKey) {
+    const model = process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-5'
+    console.log(`[ai-chat-api] Using default Anthropic model: ${model}`)
+    return anthropic(model)
+  }
+  if (hasGeminiKey) {
+    const model = process.env.GEMINI_MODEL ?? 'gemini-2.0-flash'
+    console.log(`[ai-chat-api] Using default Gemini model: ${model}`)
+    return google(model)
+  }
+  console.log(`[ai-chat-api] Using local Ollama model: ${OLLAMA_MODEL}`)
+  return ollama.chat(OLLAMA_MODEL)
+}
+
+app.get('/health', async (c) => {
+  const hasGemini = !!(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY)
+  const hasAnthropic = !!process.env.ANTHROPIC_API_KEY
+
+  // Check which Ollama models are available
+  let ollamaModels: string[] = []
+  try {
+    const ollamaBase = (process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1').replace('/v1', '')
+    const res = await fetch(`${ollamaBase}/api/tags`, { signal: AbortSignal.timeout(1000) })
+    if (res.ok) {
+      const data = await res.json() as { models?: Array<{ name: string }> }
+      ollamaModels = (data.models ?? []).map((m) => m.name)
+    }
+  } catch { /* Ollama not running */ }
+
+  const availableModels = [
+    ...ollamaModels,
+    ...(hasAnthropic ? ['claude-sonnet-4-5'] : []),
+    ...(hasGemini ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] : []),
+  ]
+
+  const model = ollamaModels[0] ?? (hasAnthropic ? (process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-5') : (process.env.GEMINI_MODEL ?? 'gemini-2.0-flash'))
+  const provider = ollamaModels.length ? 'ollama' : hasAnthropic ? 'anthropic' : 'gemini'
+
+  return c.json({
+    status: 'healthy',
+    service: 'ai-chat-api',
+    provider,
+    model,
+    availableModels,
+    mcp: {
+      ready: !!mcpState.tools,
+      toolCount: mcpState.tools ? Object.keys(mcpState.tools).length : 0,
+      error: mcpState.error,
+      initializedAt: mcpState.initializedAt,
+      servers: {
+        workloads: MCP_WORKLOADS_URL,
+        origin: MCP_ORIGIN_URL,
+        assure: MCP_ASSURE_URL,
+      },
+    },
+  })
+})
+
+// ─── API base URLs ─────────────────────────────────────────────────────────
+const WORKLOADS_API = process.env.WORKLOADS_API_URL ?? 'http://localhost:8088/api/v1'
+const ORIGIN_API    = process.env.ORIGIN_API_URL    ?? 'http://localhost:8081/api/v1'
+const ASSURE_API    = process.env.ASSURE_API_URL    ?? 'http://localhost:8085/api/v1'
+const ADMIN_TOKEN   = process.env.ADMIN_TOKEN ?? ''
+
+// ─── MCP server URLs ───────────────────────────────────────────────────────
+const MCP_WORKLOADS_URL = process.env.MCP_WORKLOADS_URL ?? 'http://localhost:8092/sse'
+const MCP_ORIGIN_URL    = process.env.MCP_ORIGIN_URL    ?? 'http://localhost:8093/sse'
+const MCP_ASSURE_URL    = process.env.MCP_ASSURE_URL    ?? 'http://localhost:8094/sse'
+
+// ─── Configurable limits ───────────────────────────────────────────────────
+// MAX_STEPS: how many LLM→tool→LLM round trips are allowed per request.
+// Set via MAX_STEPS env var; default 5.  Per-user step limits reserved for
+// future use — all users are currently unlimited at the per-request level.
+const MAX_STEPS = parseInt(process.env.MAX_STEPS ?? '5', 10)
+
+// ─── Usage tracking ────────────────────────────────────────────────────────
+// In-memory counters visible to admins via GET /api/admin/stats.
+// These reset on server restart; plug in a persistent store later if needed.
+const globalStats = {
+  totalRequests: 0,
+  totalErrors: 0,
+  rateLimitErrors: 0,
+  totalInputTokens: 0,
+  totalOutputTokens: 0,
+  startedAt: new Date().toISOString(),
+}
+
+// Per-user activity map (keyed by bearer token prefix or IP).
+// Limit enforcement is unlimited for now — this data is for future quota use.
+const userActivity = new Map<string, { requests: number; lastSeenAt: string }>()
+
+function getUserKey(c: { req: { header: (h: string) => string | undefined } }): string {
+  const auth = c.req.header('Authorization')
+  if (auth) {
+    // Use first 32 chars of token as a stable, non-reversible key
+    return `token:${auth.replace(/^Bearer\s+/i, '').substring(0, 32)}`
+  }
+  return `ip:${c.req.header('x-forwarded-for') ?? 'unknown'}`
+}
+
+function recordUserRequest(key: string) {
+  const entry = userActivity.get(key) ?? { requests: 0, lastSeenAt: '' }
+  entry.requests += 1
+  entry.lastSeenAt = new Date().toISOString()
+  userActivity.set(key, entry)
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase()
+  return (
+    msg.includes('rate limit') ||
+    msg.includes('too many requests') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('429')
+  )
+}
+
+
+// ─── MCP client state ──────────────────────────────────────────────────────
+const mcpState: {
+  clients: MCPClient[] | null
+  tools: ToolSet | null
+  error: string | null
+  initializedAt: string | null
+} = { clients: null, tools: null, error: null, initializedAt: null }
+
+async function connectMCP(name: string, url: string): Promise<MCPClient> {
+  console.log(`[ai-chat-api]   → ${name} (${url})`)
+  const client = await createMCPClient({ transport: { type: 'sse', url }, name })
+  console.log(`[ai-chat-api]   ✓ ${name} connected`)
+  return client
+}
+
+async function initMCPClients(): Promise<void> {
+  console.log('[ai-chat-api] Connecting to MCP servers...')
+  try {
+    // Connect sequentially to avoid overwhelming MCP servers
+    const workloads = await connectMCP('plate-workloads', MCP_WORKLOADS_URL)
+    const origin    = await connectMCP('plate-origin',    MCP_ORIGIN_URL)
+    const assure    = await connectMCP('plate-assure',    MCP_ASSURE_URL)
+
+    console.log('[ai-chat-api] Fetching tool definitions...')
+    const [wTools, oTools, aTools] = await Promise.all([
+      workloads.tools(),
+      origin.tools(),
+      assure.tools(),
+    ])
+    const mergedTools = { ...wTools, ...oTools, ...aTools } as ToolSet
+    mcpState.clients       = [workloads, origin, assure]
+    mcpState.tools         = mergedTools
+    mcpState.error         = null
+    mcpState.initializedAt = new Date().toISOString()
+    const n = Object.keys(mergedTools).length
+    console.log(`[ai-chat-api] MCP ready — ${n} tools loaded from workloads + origin + assure`)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    mcpState.error   = msg
+    mcpState.clients = null
+    mcpState.tools   = null
+    console.error('[ai-chat-api] MCP init failed:', msg)
+  }
+}
+
+// ─── System prompt ─────────────────────────────────────────────────────────
+const SYSTEM = `You are Plate AI, a helpful AI assistant for the Plate Platform — a Kubernetes deployment and infrastructure management system.
+
+You help users:
+- View and manage their applications, projects, and deployments
+- Monitor infrastructure platforms and clusters
+- Check the health and status of services
+- Understand their environment configurations
+- Manage GitOps settings
+- Manage test automation with Plate Assure
+
+When users ask questions, use the available tools to fetch real-time data from the Plate APIs.
+Be concise but informative. Format responses nicely using markdown when appropriate.
+If an error occurs, explain it clearly and suggest possible solutions.
+
+Available capabilities and tools:
+
+**Dashboard & Health**
+- \`get_dashboard_stats\` — platform-wide statistics (project counts, deployment counts)
+- \`get_system_health\` — Kubernetes connectivity and system health
+
+**Environments & Namespaces** (dev, qa, uat, prod)
+- \`list_environments\` — list all managed Kubernetes namespaces with status
+
+**Project & Deployment Management**
+- \`list_projects\` — list all projects, optionally filtered by environment
+- \`list_applications\` — list apps in a namespace with replicas and last deploy time
+- \`list_onboarded_projects\` — list projects onboarded via Plate (stored as K8s ConfigMaps)
+- \`get_onboarded_project\` — full onboarding details for a specific project
+- \`get_app_status\` — current status of an app across all environments
+- \`get_k8s_deployment_status\` — detailed Kubernetes deployment status
+- \`list_templates\` — available Helm chart templates (spring-boot, flask, nodejs, golang, generic)
+- \`import_repository\` — analyze a GitHub repo and auto-detect its framework
+- \`onboard_project\` — onboard a project: clone, detect framework, generate Helm chart, deploy
+
+**Application Start/Stop/Scale**
+- \`scale_app\` — scale an app to a specific replica count
+- \`restart_app\` — rolling restart of an application
+- \`stop_app\` — scale to 0 replicas
+- \`start_app\` — start a stopped application
+
+**Infrastructure Platforms (via Origin)**
+- \`origin_list_platforms\` — list all EKS clusters / infrastructure platforms
+- \`origin_get_platform\` — get platform details by ID
+- \`origin_create_platform\` — create a new EKS cluster via Crossplane + GitOps
+- \`origin_update_platform\` — update an existing platform (scale nodes, upgrade K8s version)
+- \`origin_delete_platform\` — delete a platform
+- \`origin_get_platform_status\` — provisioning and health status of a platform
+- \`origin_get_stats\` — infrastructure statistics by provider and status
+
+**GitOps Configuration**
+- \`origin_get_gitops_settings\` — get global GitOps repository settings
+- \`origin_update_gitops_settings\` — update GitOps repo URL, branch, or base path
+
+**Test Automation (via Assure)**
+- \`assure_list_test_projects\` — list all test automation projects
+- \`assure_get_test_project\` — get details of a test project
+- \`assure_create_test_project\` — create a new test project
+- \`assure_update_test_project\` — update a test project
+- \`assure_delete_test_project\` — delete a test project
+- \`assure_list_test_scenarios\` — list test scenarios, optionally filtered by project
+- \`assure_get_test_scenario\` — get a scenario with its test steps
+- \`assure_execute_test_scenario\` — run a test scenario in a cloud browser
+- \`assure_generate_test\` — generate test steps from a natural language prompt using AI
+- \`assure_list_test_runs\` — list test run history
+- \`assure_get_test_run\` — get detailed results of a specific test run
+
+Guidelines:
+- Always call the relevant tool to fetch live data rather than guessing.
+- For destructive actions (stop, delete, scale to 0) always confirm with the user first.
+- When onboarding a project or creating infrastructure, guide the user step by step.
+- Cloud providers supported: AWS, Azure, GCP.
+`
+
+// ─── Admin stats ──────────────────────────────────────────────────────────
+// GET /api/admin/stats  (requires ADMIN_TOKEN header when ADMIN_TOKEN is set)
+app.get('/api/admin/stats', (c) => {
+  if (ADMIN_TOKEN) {
+    const provided = (c.req.header('Authorization') ?? '').replace(/^Bearer\s+/i, '')
+    if (provided !== ADMIN_TOKEN) {
+      return c.json({ error: 'Unauthorized' }, 401)
+    }
+  }
+  return c.json({
+    global: globalStats,
+    config: { maxSteps: MAX_STEPS, stopWhen: `stepCountIs(${MAX_STEPS})` },
+    activeUsers: userActivity.size,
+    users: Object.fromEntries(userActivity),
+  })
+})
+
+// ─── /api/chat  (streaming) ─────────────────────────────────────────────
+app.post('/api/chat', async (c) => {
+  const reqId = crypto.randomUUID().slice(0, 8)
+  const userKey = getUserKey(c)
+
+  globalStats.totalRequests++
+  recordUserRequest(userKey)
+  console.log(`[${reqId}] ── NEW REQUEST ──────────────────────────────────`)
+  console.log(`[${reqId}] User: ${userKey}`)
+
+  let body: { messages?: any[]; message?: any; model?: string }
+  try {
+    body = await c.req.json()
+  } catch {
+    globalStats.totalErrors++
+    console.error(`[${reqId}] Invalid JSON body`)
+    return c.json({ error: 'Invalid JSON body' }, 400)
+  }
+
+  // AI SDK v6: DefaultChatTransport sends history in `messages` and the
+  // new user turn in `message` (separate field).  Merge them before converting.
+  const { messages, message, model } = body
+  const allMessages = message ? [...(messages ?? []), message] : (messages ?? [])
+
+  // Log what the chatbox sent
+  const lastMsg = allMessages[allMessages.length - 1]
+  const lastText = lastMsg?.parts?.[0]?.text ?? lastMsg?.content ?? '(empty)'
+  console.log(`[${reqId}] Model requested: ${model ?? '(default)'}`)
+  console.log(`[${reqId}] Messages received: ${allMessages.length} (history: ${(messages ?? []).length}, new: ${message ? 1 : 0})`)
+  console.log(`[${reqId}] Latest user message: "${lastText.slice(0, 200)}"`)
+
+  const local = isLocalModel(model)
+  const withTools = (!local || localSupportsTools(model))
+  console.log(`[${reqId}] Local model: ${local} | Tools enabled: ${withTools} | MCP tools loaded: ${mcpState.tools ? Object.keys(mcpState.tools).length : 0} | User auth: ${c.req.header('Authorization') ? 'yes' : 'no'}`)
+
+  // MCP tools are required for tool-capable models — fail fast if not ready
+  if (withTools && !mcpState.tools) {
+    globalStats.totalErrors++
+    console.error(`[${reqId}] REJECTED — MCP servers unavailable`)
+    return c.json({
+      error: 'MCP servers unavailable',
+      detail: mcpState.error ?? 'MCP clients not initialised yet',
+    }, 503)
+  }
+
+  const mcpTools = mcpState.tools ?? {}
+
+  // Inject the user's auth token into every MCP tool call without exposing
+  // it in the tool schema (the AI model never sees _api_token).
+  const userToken = c.req.header('Authorization') ?? ''
+  const tools: typeof mcpTools = userToken
+    ? Object.fromEntries(
+        Object.entries(mcpTools).map(([name, tool]) => [
+          name,
+          {
+            ...tool,
+            execute: async (args: any, opts: any) =>
+              (tool as any).execute({ ...args, _api_token: userToken }, opts),
+          },
+        ])
+      ) as typeof mcpTools
+    : mcpTools
+
+  // Normalize messages: convertToModelMessages requires parts-based UI format.
+  // If a message has plain `content` string but no `parts`, convert it.
+  const uiMessages = allMessages.map((m: any) => {
+    if (m.parts) return m
+    return { ...m, id: m.id ?? crypto.randomUUID(), parts: [{ type: 'text', text: String(m.content ?? '') }] }
+  })
+  const modelMessages = await convertToModelMessages(uiMessages, withTools ? { tools } : {})
+  console.log(`[${reqId}] Converted to ${modelMessages.length} model messages`)
+
+  try {
+    console.log(`[${reqId}] Calling streamText...`)
+    const startTime = Date.now()
+    const result = streamText({
+      model: getModel(model),
+      system: SYSTEM,
+      messages: modelMessages,
+      ...(withTools ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
+        onStepFinish: (event: any) => {
+          const elapsed = Date.now() - startTime
+          console.log(`[${reqId}] Step finished +${elapsed}ms`)
+          if (event.toolCalls?.length) {
+            for (const tc of event.toolCalls) {
+              console.log(`[${reqId}] Tool call: ${tc.toolName}(${JSON.stringify(tc.args ?? {}).slice(0, 150)})`)
+            }
+          }
+          if (event.toolResults?.length) {
+            for (const tr of event.toolResults) {
+              const preview = JSON.stringify(tr.result ?? tr).slice(0, 200)
+              console.log(`[${reqId}] Tool result [${tr.toolName}]: ${preview}`)
+            }
+          }
+          if (event.usage) {
+            console.log(`[${reqId}] Step tokens — in: ${event.usage.inputTokens}, out: ${event.usage.outputTokens}`)
+          }
+        },
+        onFinish: ({ usage, steps }) => {
+          const elapsed = Date.now() - startTime
+          if (usage) {
+            globalStats.totalInputTokens += usage.inputTokens ?? 0
+            globalStats.totalOutputTokens += usage.outputTokens ?? 0
+          }
+          console.log(`[${reqId}] ── DONE ── ${steps?.length ?? '?'} steps, ${usage?.inputTokens ?? '?'}in/${usage?.outputTokens ?? '?'}out tokens, ${elapsed}ms`)
+        },
+      })
+
+      return result.toUIMessageStreamResponse({
+        onError: (err) => {
+          globalStats.totalErrors++
+          if (isRateLimitError(err)) {
+            globalStats.rateLimitErrors++
+            console.warn(`[${reqId}] Rate limit hit:`, err)
+            return 'AI usage limit reached. Please wait a moment and try again.'
+          }
+          console.error(`[${reqId}] Stream error:`, err)
+          return 'An error occurred while processing your request.'
+        },
+      })
+    } catch (err) {
+      globalStats.totalErrors++
+      if (isRateLimitError(err)) {
+        globalStats.rateLimitErrors++
+        console.warn(`[${reqId}] Rate limit hit (pre-stream):`, err)
+        return c.json({ error: 'AI usage limit reached. Please wait a moment and try again.' }, 429)
+      }
+      console.error(`[${reqId}] Chat error:`, err)
+      const msg = err instanceof Error ? err.message : 'Internal server error'
+      return c.json({ error: msg }, 500)
+    }
+})
+
+// ─── Graceful shutdown ────────────────────────────────────────────────────
+async function closeMCPClients() {
+  if (mcpState.clients) {
+    await Promise.allSettled(mcpState.clients.map((c) => c.close()))
+    mcpState.clients = null
+    mcpState.tools = null
+  }
+}
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, async () => {
+    console.log(`[ai-chat-api] ${sig} received, closing MCP clients...`)
+    await closeMCPClients()
+    process.exit(0)
+  })
+}
+
+// ─── Boot ──────────────────────────────────────────────────────────────────
+const PORT = parseInt(process.env.PORT ?? '3010', 10)
+serve({ fetch: app.fetch, port: PORT }, () => {
+  console.log(`[ai-chat-api] Listening on http://localhost:${PORT}`)
+  console.log(`[ai-chat-api] Workloads API → ${WORKLOADS_API}`)
+  console.log(`[ai-chat-api] Origin API    → ${ORIGIN_API}`)
+  console.log(`[ai-chat-api] Assure API    → ${ASSURE_API}`)
+  console.log(`[ai-chat-api] Max steps     → ${MAX_STEPS} (set MAX_STEPS env to override)`)
+  console.log(`[ai-chat-api] Admin stats   → GET /api/admin/stats${ADMIN_TOKEN ? ' (protected)' : ' (no ADMIN_TOKEN set)'}`)
+  // Connect to MCP servers — retry up to 5 times with backoff
+  ;(async () => {
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await initMCPClients()
+      if (mcpState.tools) break
+      if (attempt < 5) {
+        const delay = attempt * 3000
+        console.log(`[ai-chat-api] Retrying MCP in ${delay / 1000}s (attempt ${attempt}/5)...`)
+        await new Promise(r => setTimeout(r, delay))
+      }
+    }
+    if (!mcpState.tools) console.error('[ai-chat-api] Fatal: could not connect to MCP servers after 5 attempts')
+  })()
+})
