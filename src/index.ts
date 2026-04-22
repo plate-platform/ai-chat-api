@@ -189,6 +189,50 @@ function recordUserRequest(key: string) {
   userActivity.set(key, entry)
 }
 
+function extractErrorDetail(err: unknown): string {
+  if (!err) return 'Unknown error'
+  const anyErr = err as any
+  // AI SDK APICallError exposes provider response body/data
+  const providerMsg =
+    anyErr?.data?.error?.message ??
+    anyErr?.responseBody?.error?.message ??
+    anyErr?.cause?.data?.error?.message
+  if (typeof providerMsg === 'string' && providerMsg.length) return providerMsg
+  if (typeof anyErr?.responseBody === 'string' && anyErr.responseBody.length) {
+    try {
+      const parsed = JSON.parse(anyErr.responseBody)
+      if (parsed?.error?.message) return String(parsed.error.message)
+    } catch { /* not JSON */ }
+  }
+  if (err instanceof Error && err.message) return err.message
+  return String(err)
+}
+
+// Build a structured error payload the UI can parse for a collapsible
+// "more details" section. Returned as a JSON string because the AI SDK
+// stream onError must return a string.
+function buildErrorPayload(err: unknown): string {
+  const anyErr = err as any
+  const message = extractErrorDetail(err)
+  const details: Record<string, unknown> = {}
+  if (anyErr?.name) details.name = anyErr.name
+  if (anyErr?.statusCode) details.statusCode = anyErr.statusCode
+  if (anyErr?.url) details.url = anyErr.url
+  if (anyErr?.data?.error?.type) details.errorType = anyErr.data.error.type
+  const requestId =
+    anyErr?.responseHeaders?.['request-id'] ??
+    anyErr?.responseHeaders?.['x-request-id']
+  if (requestId) details.requestId = requestId
+  if (anyErr?.responseBody) {
+    details.responseBody =
+      typeof anyErr.responseBody === 'string'
+        ? anyErr.responseBody
+        : JSON.stringify(anyErr.responseBody)
+  }
+  if (err instanceof Error && err.stack) details.stack = err.stack
+  return JSON.stringify({ __plateError: true, message, details })
+}
+
 function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase()
   return (
@@ -451,22 +495,23 @@ app.post('/api/chat', async (c) => {
           if (isRateLimitError(err)) {
             globalStats.rateLimitErrors++
             console.warn(`[${reqId}] Rate limit hit:`, err)
-            return 'AI usage limit reached. Please wait a moment and try again.'
+          } else {
+            console.error(`[${reqId}] Stream error:`, err)
           }
-          console.error(`[${reqId}] Stream error:`, err)
-          return 'An error occurred while processing your request.'
+          return buildErrorPayload(err)
         },
       })
     } catch (err) {
       globalStats.totalErrors++
+      const detail = extractErrorDetail(err)
+      const payload = JSON.parse(buildErrorPayload(err))
       if (isRateLimitError(err)) {
         globalStats.rateLimitErrors++
         console.warn(`[${reqId}] Rate limit hit (pre-stream):`, err)
-        return c.json({ error: 'AI usage limit reached. Please wait a moment and try again.' }, 429)
+        return c.json({ error: detail, ...payload }, 429)
       }
       console.error(`[${reqId}] Chat error:`, err)
-      const msg = err instanceof Error ? err.message : 'Internal server error'
-      return c.json({ error: msg }, 500)
+      return c.json({ error: detail, ...payload }, 500)
     }
 })
 
