@@ -233,6 +233,32 @@ function buildErrorPayload(err: unknown): string {
   return JSON.stringify({ __plateError: true, message, details })
 }
 
+// Render the client-supplied page context into a system-prompt block.
+// Keeps payloads bounded (8KB) so a chatty MFE can't blow up the prompt.
+const MAX_CONTEXT_BYTES = 8 * 1024
+function formatClientContext(ctx: any, reqId: string): string {
+  if (!ctx || typeof ctx !== 'object') return ''
+  let json: string
+  try { json = JSON.stringify(ctx.data ?? null, null, 2) }
+  catch { return '' }
+  if (json.length > MAX_CONTEXT_BYTES) {
+    json = json.slice(0, MAX_CONTEXT_BYTES) + '\n…[truncated]'
+  }
+  const where = [ctx.mfe, ctx.scope].filter(Boolean).join('/')
+  const entity = ctx.entity ? ` (entity: ${ctx.entity})` : ''
+  const route = ctx.route ? `\nRoute: ${ctx.route}` : ''
+  console.log(`[${reqId}] Client context: ${where}${entity} (${json.length} bytes)`)
+  return [
+    '# Current page context',
+    `The user is currently viewing the **${where || 'platform'}** view${entity}.${route}`,
+    'Treat references like "this app", "the current namespace", or "here" as referring to the entity below when ambiguous.',
+    'Visible data:',
+    '```json',
+    json,
+    '```',
+  ].join('\n')
+}
+
 function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase()
   return (
@@ -391,7 +417,7 @@ app.post('/api/chat', async (c) => {
   console.log(`[${reqId}] ── NEW REQUEST ──────────────────────────────────`)
   console.log(`[${reqId}] User: ${userKey}`)
 
-  let body: { messages?: any[]; message?: any; model?: string }
+  let body: { messages?: any[]; message?: any; model?: string; clientContext?: any }
   try {
     body = await c.req.json()
   } catch {
@@ -402,7 +428,7 @@ app.post('/api/chat', async (c) => {
 
   // AI SDK v6: DefaultChatTransport sends history in `messages` and the
   // new user turn in `message` (separate field).  Merge them before converting.
-  const { messages, message, model } = body
+  const { messages, message, model, clientContext } = body
   const allMessages = message ? [...(messages ?? []), message] : (messages ?? [])
 
   // Log what the chatbox sent
@@ -453,12 +479,20 @@ app.post('/api/chat', async (c) => {
   const modelMessages = await convertToModelMessages(uiMessages, withTools ? { tools } : {})
   console.log(`[${reqId}] Converted to ${modelMessages.length} model messages`)
 
+  // Page-context injection. The chat client (chat-mfe) attaches a
+  // `clientContext` object describing what the user is currently looking at
+  // (which MFE, which entity, a redacted data snapshot). We prepend it to
+  // the system prompt so the model can resolve "this app" / "the current
+  // namespace" without an extra tool call.
+  const contextSystem = formatClientContext(clientContext, reqId)
+  const systemPrompt = contextSystem ? `${SYSTEM}\n\n${contextSystem}` : SYSTEM
+
   try {
     console.log(`[${reqId}] Calling streamText...`)
     const startTime = Date.now()
     const result = streamText({
       model: getModel(model),
-      system: SYSTEM,
+      system: systemPrompt,
       messages: modelMessages,
       ...(withTools ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
         onStepFinish: (event: any) => {
