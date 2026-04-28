@@ -83,7 +83,7 @@ function getModel(modelName?: string) {
 
   // Default: prefer Anthropic, then Gemini
   if (hasAnthropicKey) {
-    const model = process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-5'
+    const model = process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-6'
     console.log(`[ai-chat-api] Using default Anthropic model: ${model}`)
     return anthropic(model)
   }
@@ -113,11 +113,11 @@ app.get('/health', async (c) => {
 
   const availableModels = [
     ...ollamaModels,
-    ...(hasAnthropic ? ['claude-sonnet-4-5'] : []),
+    ...(hasAnthropic ? ['claude-sonnet-4-6'] : []),
     ...(hasGemini ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] : []),
   ]
 
-  const model = ollamaModels[0] ?? (hasAnthropic ? (process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-5') : (process.env.GEMINI_MODEL ?? 'gemini-2.0-flash'))
+  const model = ollamaModels[0] ?? (hasAnthropic ? (process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-6') : (process.env.GEMINI_MODEL ?? 'gemini-2.0-flash'))
   const provider = ollamaModels.length ? 'ollama' : hasAnthropic ? 'anthropic' : 'gemini'
 
   return c.json({
@@ -419,6 +419,33 @@ app.get('/api/admin/stats', (c) => {
   })
 })
 
+// ─── /api/execute-write  (confirmed workspace file write) ───────────────
+// Called by the chat UI after the user clicks "Apply changes" on a
+// workspace_write_file confirmation card. Executes the MCP tool directly
+// using the caller's auth token, bypassing the manual-tool gate in /api/chat.
+app.post('/api/execute-write', async (c) => {
+  const userToken = c.req.header('Authorization') ?? ''
+  const body = await c.req.json().catch(() => ({}))
+  const { project_id, path, content } = body as any
+
+  if (!project_id || !path || content === undefined) {
+    return c.json({ error: 'project_id, path, and content are required' }, 400)
+  }
+
+  const executeFn = (mcpState.tools as any)?.workspace_write_file?.execute
+  if (!executeFn) {
+    return c.json({ error: 'workspace_write_file tool not available — MCP server may be down' }, 503)
+  }
+
+  try {
+    const result = await executeFn({ project_id, path, content, _api_token: userToken })
+    return c.json(result)
+  } catch (err: any) {
+    console.error('[execute-write] error:', err)
+    return c.json({ error: String(err?.message ?? err) }, 500)
+  }
+})
+
 // ─── /api/chat  (streaming) ─────────────────────────────────────────────
 app.post('/api/chat', async (c) => {
   const reqId = crypto.randomUUID().slice(0, 8)
@@ -469,7 +496,7 @@ app.post('/api/chat', async (c) => {
   // Inject the user's auth token into every MCP tool call without exposing
   // it in the tool schema (the AI model never sees _api_token).
   const userToken = c.req.header('Authorization') ?? ''
-  const tools: typeof mcpTools = userToken
+  const toolsWithToken = userToken
     ? Object.fromEntries(
         Object.entries(mcpTools).map(([name, tool]) => [
           name,
@@ -479,8 +506,18 @@ app.post('/api/chat', async (c) => {
               (tool as any).execute({ ...args, _api_token: userToken }, opts),
           },
         ])
-      ) as typeof mcpTools
-    : mcpTools
+      )
+    : { ...mcpTools }
+
+  // workspace_write_file requires explicit user confirmation in the UI before
+  // the file is written. Strip execute to make it a "manual" tool: the backend
+  // streams the tool call, the frontend shows an Apply/Discard card, and calls
+  // addToolOutput() which triggers the actual write via /api/execute-write.
+  if (toolsWithToken['workspace_write_file']) {
+    const { execute: _drop, ...manualTool } = toolsWithToken['workspace_write_file'] as any
+    toolsWithToken['workspace_write_file'] = manualTool
+  }
+  const tools: typeof mcpTools = toolsWithToken as typeof mcpTools
 
   // Normalize messages: convertToModelMessages requires parts-based UI format.
   // If a message has plain `content` string but no `parts`, convert it.
