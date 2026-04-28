@@ -545,7 +545,20 @@ app.post('/api/chat', async (c) => {
       model: getModel(model),
       system: systemPrompt,
       messages: modelMessages,
-      ...(withTools ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
+      ...(withTools ? {
+          tools,
+          stopWhen: [
+            stepCountIs(MAX_STEPS),
+            // workspace_write_file has no execute (manual tool — frontend shows
+            // confirmation). Stop the loop immediately when it is called so that
+            // streamText does NOT attempt a follow-up step with an unanswered
+            // tool call in the history (which throws AI_MissingToolResultsError).
+            (opts: any) =>
+              opts.steps?.at(-1)?.toolCalls?.some(
+                (tc: any) => tc.toolName === 'workspace_write_file'
+              ) ?? false,
+          ],
+        } : {}),
         onStepFinish: (event: any) => {
           const elapsed = Date.now() - startTime
           console.log(`[${reqId}] Step finished +${elapsed}ms`)
