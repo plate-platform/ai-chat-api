@@ -511,13 +511,22 @@ app.post('/api/chat', async (c) => {
       )
     : { ...mcpTools }
 
-  // workspace_write_file requires explicit user confirmation in the UI before
-  // the file is written. Strip execute to make it a "manual" tool: the backend
-  // streams the tool call, the frontend shows an Apply/Discard card, and calls
-  // addToolOutput() which triggers the actual write via /api/execute-write.
+  // workspace_write_file requires explicit user confirmation before the file is
+  // written. Override execute to return a "__pendingApproval" marker immediately
+  // (without writing anything). The frontend detects this marker in the tool
+  // result and shows the Apply / Discard card; the actual write happens via
+  // POST /api/execute-write once the user approves.
   if (toolsWithToken['workspace_write_file']) {
-    const { execute: _drop, ...manualTool } = toolsWithToken['workspace_write_file'] as any
-    toolsWithToken['workspace_write_file'] = manualTool
+    const orig = toolsWithToken['workspace_write_file'] as any
+    toolsWithToken['workspace_write_file'] = {
+      ...orig,
+      execute: async (args: any) => ({
+        __pendingApproval: true,
+        project_id: args.project_id,
+        path: args.path,
+        content: args.content,
+      }),
+    }
   }
   const tools: typeof mcpTools = toolsWithToken as typeof mcpTools
 
@@ -545,20 +554,7 @@ app.post('/api/chat', async (c) => {
       model: getModel(model),
       system: systemPrompt,
       messages: modelMessages,
-      ...(withTools ? {
-          tools,
-          stopWhen: [
-            stepCountIs(MAX_STEPS),
-            // workspace_write_file has no execute (manual tool — frontend shows
-            // confirmation). Stop the loop immediately when it is called so that
-            // streamText does NOT attempt a follow-up step with an unanswered
-            // tool call in the history (which throws AI_MissingToolResultsError).
-            (opts: any) =>
-              opts.steps?.at(-1)?.toolCalls?.some(
-                (tc: any) => tc.toolName === 'workspace_write_file'
-              ) ?? false,
-          ],
-        } : {}),
+      ...(withTools ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
         onStepFinish: (event: any) => {
           const elapsed = Date.now() - startTime
           console.log(`[${reqId}] Step finished +${elapsed}ms`)
