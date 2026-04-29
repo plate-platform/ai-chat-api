@@ -520,11 +520,19 @@ app.post('/api/chat', async (c) => {
     const orig = toolsWithToken['workspace_write_file'] as any
     toolsWithToken['workspace_write_file'] = {
       ...orig,
+      // Return in MCP content-array format so the AI SDK extracts it correctly
+      // into part.toolInvocation.result on the frontend. A plain object would be
+      // ignored because the SDK looks for content[0].text to build the result.
       execute: async (args: any) => ({
-        __pendingApproval: true,
-        project_id: args.project_id,
-        path: args.path,
-        content: args.content,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            __pendingApproval: true,
+            project_id: args.project_id,
+            path: args.path,
+            content: args.content,
+          }),
+        }],
       }),
     }
   }
