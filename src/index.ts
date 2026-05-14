@@ -404,6 +404,23 @@ Guidelines:
 - Cloud providers supported: AWS, Azure, GCP.
 `
 
+// ─── Features ─────────────────────────────────────────────────────────────
+// GET /api/v1/features — no auth required, queried by shell on boot
+app.get('/api/v1/features', (c) => {
+  return c.json({
+    service: 'ai-chat-api',
+    tier: 'oss',
+    version: '1.0.0',
+    features: {
+      streaming_chat: true,
+      tool_calling: true,
+      multi_model: true,
+      local_models: true,
+    },
+    providers: ['anthropic', 'google', 'ollama'],
+  })
+})
+
 // ─── Admin stats ──────────────────────────────────────────────────────────
 // GET /api/admin/stats  (requires ADMIN_TOKEN header when ADMIN_TOKEN is set)
 app.get('/api/admin/stats', (c) => {
