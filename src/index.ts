@@ -6,18 +6,39 @@ import { anthropic } from '@ai-sdk/anthropic'
 import { google } from '@ai-sdk/google'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createMCPClient, type MCPClient } from '@ai-sdk/mcp'
+import { validateOrExit } from './startup-validator.js'
+import { CostReporter, type CanonicalProvider } from './cost-reporter.js'
+
+// ─── Boot validation (plan §5.4, §7.5) ────────────────────────────────────
+// MUST run before any AI SDK usage so missing/invalid env vars fail fast and
+// CUSTOMER_* keys can be mirrored into the standard env vars the SDKs read.
+const startupCfg = validateOrExit()
 
 const ollama = createOpenAI({
   baseURL: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1',
   apiKey: 'ollama', // required by the provider but unused by Ollama
 })
-import { convertToModelMessages, stepCountIs, streamText, type ToolSet } from 'ai'
+import { convertToModelMessages, generateText, stepCountIs, streamText, type ToolSet } from 'ai'
 
 // AI SDK Google provider reads GOOGLE_GENERATIVE_AI_API_KEY.
 // Keep backward compatibility with existing GEMINI_API_KEY setups.
+// (startup-validator also performs this mirror; this is belt-and-suspenders.)
 if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY && process.env.GEMINI_API_KEY) {
   process.env.GOOGLE_GENERATIVE_AI_API_KEY = process.env.GEMINI_API_KEY
 }
+
+// ─── Cost reporter (plan §5, §9) ──────────────────────────────────────────
+// Non-blocking, bounded queue, posts to cost-api. AI requests never fail
+// because telemetry failed.
+const COST_API_URL = process.env.COST_API_URL ?? 'http://localhost:8090'
+const COST_API_S2S_TOKEN = process.env.COST_API_S2S_TOKEN ?? ''
+const costReporter = new CostReporter({
+  costApiUrl: COST_API_URL,
+  s2sToken: COST_API_S2S_TOKEN,
+  environment: startupCfg.plateEnv,
+  customerId: startupCfg.customerId ?? undefined,
+  providerPayer: startupCfg.providerPayer,
+})
 
 const app = new Hono()
 
@@ -60,7 +81,16 @@ const TOOL_CAPABLE_LOCAL = [
 const localSupportsTools = (m?: string) =>
   !!m && TOOL_CAPABLE_LOCAL.some(p => m.startsWith(p))
 
-function getModel(modelName?: string) {
+/**
+ * Resolve the provider/model decision in one place.
+ * `providerHint` is the canonical name ('anthropic' | 'google') for cost reporting,
+ * or 'ollama' which the cost-reporter will drop (plan §5.5).
+ */
+function pickModel(modelName?: string): {
+  model: ReturnType<typeof anthropic>
+  providerHint: CanonicalProvider | 'ollama'
+  modelString: string
+} {
   const hasGeminiKey = !!(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY)
   const hasAnthropicKey = !!process.env.ANTHROPIC_API_KEY
 
@@ -69,31 +99,36 @@ function getModel(modelName?: string) {
     if (modelName.startsWith('ollama/') || modelName.startsWith('gemma') || modelName.startsWith('llama') || modelName.startsWith('mistral') || modelName.startsWith('qwen')) {
       const localModel = modelName.startsWith('ollama/') ? modelName.slice(7) : modelName
       console.log(`[ai-chat-api] Using local Ollama model: ${localModel}`)
-      return ollama.chat(localModel)
+      return { model: ollama.chat(localModel) as any, providerHint: 'ollama', modelString: localModel }
     }
     if (modelName.startsWith('claude') && hasAnthropicKey) {
       console.log(`[ai-chat-api] Using requested Anthropic model: ${modelName}`)
-      return anthropic(modelName)
+      return { model: anthropic(modelName), providerHint: 'anthropic', modelString: modelName }
     }
     if (modelName.startsWith('gemini') && hasGeminiKey) {
       console.log(`[ai-chat-api] Using requested Gemini model: ${modelName}`)
-      return google(modelName)
+      return { model: google(modelName) as any, providerHint: 'google', modelString: modelName }
     }
   }
 
   // Default: prefer Anthropic, then Gemini
   if (hasAnthropicKey) {
-    const model = process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-6'
-    console.log(`[ai-chat-api] Using default Anthropic model: ${model}`)
-    return anthropic(model)
+    const m = process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-6'
+    console.log(`[ai-chat-api] Using default Anthropic model: ${m}`)
+    return { model: anthropic(m), providerHint: 'anthropic', modelString: m }
   }
   if (hasGeminiKey) {
-    const model = process.env.GEMINI_MODEL ?? 'gemini-2.0-flash'
-    console.log(`[ai-chat-api] Using default Gemini model: ${model}`)
-    return google(model)
+    const m = process.env.GEMINI_MODEL ?? 'gemini-2.0-flash'
+    console.log(`[ai-chat-api] Using default Gemini model: ${m}`)
+    return { model: google(m) as any, providerHint: 'google', modelString: m }
   }
   console.log(`[ai-chat-api] Using local Ollama model: ${OLLAMA_MODEL}`)
-  return ollama.chat(OLLAMA_MODEL)
+  return { model: ollama.chat(OLLAMA_MODEL) as any, providerHint: 'ollama', modelString: OLLAMA_MODEL }
+}
+
+/** Legacy shim — kept for any callers that just want the model instance. */
+function getModel(modelName?: string) {
+  return pickModel(modelName).model
 }
 
 app.get('/health', async (c) => {
@@ -435,6 +470,7 @@ app.get('/api/admin/stats', (c) => {
     config: { maxSteps: MAX_STEPS, stopWhen: `stepCountIs(${MAX_STEPS})` },
     activeUsers: userActivity.size,
     users: Object.fromEntries(userActivity),
+    costReporter: costReporter.getMetrics(),
   })
 })
 
@@ -466,6 +502,167 @@ app.post('/api/execute-write', async (c) => {
 })
 
 // ─── /api/chat  (streaming) ─────────────────────────────────────────────
+// ─── /api/completion  (non-streaming, server-to-server) ────────────────
+//
+// Phase 7 gateway consolidation (plan §8.3). Lets Assure (and any other Go
+// service) route AI calls through ai-chat-api instead of hitting providers
+// directly, so credentials, model selection, and cost reporting all stay
+// in one place. Browser callers are explicitly rejected — same §12.3
+// pattern cost-api uses for POST /usage/events.
+//
+// Auth: Bearer token from COMPLETION_S2S_TOKENS (comma-separated env var).
+// If the env var is unset OR a request comes from a browser origin, the
+// endpoint refuses. There's no user-JWT path.
+const completionS2STokenSet = new Set(
+  (process.env.COMPLETION_S2S_TOKENS ?? '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean),
+)
+
+interface CompletionRequestBody {
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  model?: string
+  temperature?: number
+  maxTokens?: number
+  attribution?: {
+    component?: string
+    submodule?: string
+    projectId?: string
+    runId?: string
+    eventId?: string
+  }
+}
+
+app.post('/api/completion', async (c) => {
+  // Browser-origin denial — same critical rule as cost-api POST /usage/events.
+  // Leaked S2S token in a browser is meaningless if we refuse here.
+  const origin = c.req.header('Origin')
+  if (origin) {
+    return c.json({ error: 'browser-origin requests are not permitted on this endpoint' }, 403)
+  }
+
+  const auth = c.req.header('Authorization') ?? ''
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
+  if (!token || !completionS2STokenSet.has(token)) {
+    return c.json({ error: completionS2STokenSet.size === 0
+      ? 'completion endpoint disabled (set COMPLETION_S2S_TOKENS)'
+      : 'invalid token' }, 401)
+  }
+
+  const reqId = crypto.randomUUID().slice(0, 8)
+  globalStats.totalRequests++
+
+  let body: CompletionRequestBody
+  try {
+    body = await c.req.json<CompletionRequestBody>()
+  } catch {
+    globalStats.totalErrors++
+    return c.json({ error: 'Invalid JSON body' }, 400)
+  }
+
+  if (!Array.isArray(body.messages) || body.messages.length === 0) {
+    return c.json({ error: 'messages must be a non-empty array' }, 400)
+  }
+
+  const picked = pickModel(body.model)
+  // Separate the first system message (if any) — generateText takes it as a
+  // distinct field rather than as part of the message array.
+  let systemPrompt: string | undefined
+  const chatMessages = body.messages.filter((m) => {
+    if (m.role === 'system' && !systemPrompt) {
+      systemPrompt = m.content
+      return false
+    }
+    return true
+  })
+
+  // Attribution from the caller (Assure passes component=assure,
+  // submodule=test_generation, etc.). Defaults keep the event ingestable
+  // even if the caller forgot.
+  const attr = body.attribution ?? {}
+  const costComponent = attr.component ?? 'completion'
+  const costSubmodule = attr.submodule ?? 'server'
+  const costProjectId = attr.projectId
+  const costRunId = attr.runId ?? reqId
+  const costEventId = attr.eventId
+
+  const startTime = Date.now()
+  try {
+    const result = await generateText({
+      model: picked.model,
+      ...(systemPrompt ? { system: systemPrompt } : {}),
+      messages: chatMessages.map((m) => ({ role: m.role, content: m.content })) as any,
+      ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
+      ...(typeof body.maxTokens === 'number' ? { maxOutputTokens: body.maxTokens } : {}),
+    })
+
+    const elapsed = Date.now() - startTime
+    const usage = result.usage
+    if (usage) {
+      globalStats.totalInputTokens += usage.inputTokens ?? 0
+      globalStats.totalOutputTokens += usage.outputTokens ?? 0
+    }
+    console.log(`[${reqId}] /completion DONE model=${picked.modelString} provider=${picked.providerHint} ${usage?.inputTokens ?? '?'}in/${usage?.outputTokens ?? '?'}out ${elapsed}ms`)
+
+    // Cost reporting flows the SAME way as /api/chat. Per plan §8.3, this
+    // is the whole point of routing through ai-chat-api — one chokepoint.
+    costReporter.report({
+      provider: picked.providerHint,
+      model: picked.modelString,
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      status: 'success',
+      latencyMs: elapsed,
+      component: costComponent,
+      submodule: costSubmodule,
+      projectId: costProjectId,
+      runId: costRunId,
+      eventId: costEventId,
+      aiSDKUsage: usage as any,
+    })
+
+    return c.json({
+      content: result.text,
+      provider: picked.providerHint,
+      model: picked.modelString,
+      usage: {
+        input_tokens: usage?.inputTokens ?? 0,
+        output_tokens: usage?.outputTokens ?? 0,
+        total_tokens: usage?.totalTokens ?? ((usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0)),
+      },
+      latency_ms: elapsed,
+      finish_reason: result.finishReason ?? 'stop',
+    })
+  } catch (err) {
+    globalStats.totalErrors++
+    const detail = extractErrorDetail(err)
+    console.error(`[${reqId}] /completion error: ${detail}`)
+
+    // Report failure too — keeps cost-api's event count honest even when
+    // a call dies before any tokens were spent.
+    costReporter.report({
+      provider: picked.providerHint,
+      model: picked.modelString,
+      inputTokens: 0,
+      outputTokens: 0,
+      status: 'failed',
+      errorType: detail.slice(0, 200),
+      component: costComponent,
+      submodule: costSubmodule,
+      projectId: costProjectId,
+      runId: costRunId,
+      eventId: costEventId,
+    })
+
+    if (isRateLimitError(err)) {
+      globalStats.rateLimitErrors++
+      return c.json({ error: detail }, 429)
+    }
+    return c.json({ error: detail }, 500)
+  }
+})
+
 app.post('/api/chat', async (c) => {
   const reqId = crypto.randomUUID().slice(0, 8)
   const userKey = getUserKey(c)
@@ -575,8 +772,13 @@ app.post('/api/chat', async (c) => {
   try {
     console.log(`[${reqId}] Calling streamText...`)
     const startTime = Date.now()
+    const picked = pickModel(model)
+    // Cost-attribution context from clientContext (plan §6.1).
+    const costComponent = clientContext?.mfe ?? 'chat'
+    const costSubmodule = clientContext?.scope ?? 'assistant'
+    const costProjectId = clientContext?.data?.project_id ?? undefined
     const result = streamText({
-      model: getModel(model),
+      model: picked.model,
       system: systemPrompt,
       messages: modelMessages,
       ...(withTools ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
@@ -605,6 +807,21 @@ app.post('/api/chat', async (c) => {
             globalStats.totalOutputTokens += usage.outputTokens ?? 0
           }
           console.log(`[${reqId}] ── DONE ── ${steps?.length ?? '?'} steps, ${usage?.inputTokens ?? '?'}in/${usage?.outputTokens ?? '?'}out tokens, ${elapsed}ms`)
+
+          // Report to cost-api. Non-blocking — never throws (plan §5.3).
+          costReporter.report({
+            provider: picked.providerHint,        // 'anthropic' | 'google' | 'ollama' (ollama dropped at helper)
+            model: picked.modelString,
+            inputTokens: usage?.inputTokens ?? 0,
+            outputTokens: usage?.outputTokens ?? 0,
+            status: 'success',
+            latencyMs: elapsed,
+            component: costComponent,
+            submodule: costSubmodule,
+            projectId: costProjectId,
+            runId: reqId,                          // chat session reqId doubles as run_id (plan §6 — chat has no project run)
+            aiSDKUsage: usage as any,
+          })
         },
       })
 
@@ -624,6 +841,25 @@ app.post('/api/chat', async (c) => {
       globalStats.totalErrors++
       const detail = extractErrorDetail(err)
       const payload = JSON.parse(buildErrorPayload(err))
+      // Report pre-stream failure to cost-api. Provider never responded so
+      // we have no usage; cost-api will record cost_source='estimated', cost=0
+      // (plan §11.2).
+      const picked = pickModel(model)
+      const costComponent = clientContext?.mfe ?? 'chat'
+      const costSubmodule = clientContext?.scope ?? 'assistant'
+      const costProjectId = clientContext?.data?.project_id ?? undefined
+      costReporter.report({
+        provider: picked.providerHint,
+        model: picked.modelString,
+        inputTokens: 0,
+        outputTokens: 0,
+        status: isRateLimitError(err) ? 'failed' : 'failed',
+        errorType: detail.slice(0, 200),
+        component: costComponent,
+        submodule: costSubmodule,
+        projectId: costProjectId,
+        runId: reqId,
+      })
       if (isRateLimitError(err)) {
         globalStats.rateLimitErrors++
         console.warn(`[${reqId}] Rate limit hit (pre-stream):`, err)
@@ -644,8 +880,11 @@ async function closeMCPClients() {
 }
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, async () => {
-    console.log(`[ai-chat-api] ${sig} received, closing MCP clients...`)
-    await closeMCPClients()
+    console.log(`[ai-chat-api] ${sig} received, closing MCP clients and flushing cost reporter...`)
+    await Promise.allSettled([
+      closeMCPClients(),
+      costReporter.shutdown(),
+    ])
     process.exit(0)
   })
 }
