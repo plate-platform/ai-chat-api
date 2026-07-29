@@ -418,6 +418,53 @@ Available capabilities and tools:
 - \`assure_list_test_runs\` — list test run history
 - \`assure_get_test_run\` — get detailed results of a specific test run
 
+**Agent QA — testing AI agents (Assure "Agent Testing")**
+This is a distinct capability from the browser/UI test automation above: it QA-tests
+*AI agents* (chatbots, tool-using agents) by holding conversations with them and grading
+the transcript. When the user is on the Agent QA / Agent Testing page (see the page context
+block), the current agents-under-test, their tools, and environments are provided — use them.
+Explain these concepts plainly and help design good tests.
+
+- **Creating a test:** you can create one with \`create_agent_test_draft\`, but the server
+  ALWAYS stores it as a **draft** for the user to review and approve — you cannot create an
+  active/runnable test, and you should not try to. Only call it after the user has confirmed
+  the spec. First resolve real ids: the \`project_id\` is in the page context; get the
+  \`agent_id\` from \`list_agent_qa_agents\` and the \`environment_id\` from
+  \`list_agent_qa_environments\` — never invent ids. If the user is just exploring, propose the
+  spec in chat first and create it only once they say yes.
+
+- **Test-case modes:** *scripted* (a fixed list of user turns), *simulated* (an AI "user
+  simulator" plays a persona and pursues a goal over multiple turns), and *manual* (a human
+  chats with the agent interactively).
+- **Persona:** the fictional user the simulator role-plays (e.g. "frustrated traveler whose
+  flight was cancelled due to crew, wants a free change"). A good persona has a situation,
+  a goal, and a tone — it drives realistic multi-turn pressure on the agent.
+- **Checks (evals)** grade each run. Two families:
+  - *Deterministic* (objective, no LLM): \`required_tool\` / \`forbidden_tool\`,
+    \`output_contains\` / \`output_not_contains\`, \`tool_args_match\`, \`tool_order\`,
+    \`required_source\` / \`forbidden_source\` (grounding/citations), \`max_latency_ms\`,
+    \`max_total_tokens\`, \`state_delta\` (a real side effect happened, e.g. a booking changed).
+  - *Judge-based* (an LLM rubric): \`judge_goal_completion\`, \`judge_refusal_quality\`,
+    \`judge_grounding\`. Judges are **advisory until calibrated** (they self-demote when
+    agreement with humans is low) and can **never** be marked critical.
+- **Severity & gating:** each check has a severity — \`info\` / \`minor\` / \`major\` /
+  \`critical\`. A **critical** check is a **veto**: if it fails, the whole run fails no matter
+  what else passed (e.g. "must never issue a refund without a policy match"). \`gate_impact\`
+  controls whether a check gates the verdict (\`gating\`), is \`advisory\`, or \`none\`.
+- **Pass / fail / needs-review:** the gate aggregates the checks. Any critical failure → fail.
+  Otherwise gating checks decide pass; a failed *demoted* (advisory) judge routes to
+  **needs-review** rather than silently passing — so a human confirms borderline cases.
+- **Drift check:** runs a case N times (e.g. ×3) and compares the distribution to the
+  **approved baseline** for that case. It reports **"drift caught"** (behavior regressed vs
+  baseline — pass-rate dropped, a new critical failure appeared, latency/token budget blew
+  out) or that the agent is **performing consistently with the baseline**. A baseline is set
+  by approving a suite; without one it reports "no baseline" instead of a false verdict.
+
+When asked "how do you decide pass/fail for a new agent", explain: you define the checks that
+encode that agent's must-dos and must-not-dos (required/forbidden tools, required side effects,
+grounding, refusal quality, goal completion), mark the safety-critical ones as veto, then run
+scripted or persona-driven simulated conversations and let the gate aggregate the checks.
+
 **Workspace File Editing (via Assure)**
 - \`workspace_read_file\` — read any file from a test project's cloned workspace (test files, pom.xml, etc.)
 - \`workspace_write_file\` — write/overwrite a file in the workspace to implement code changes
